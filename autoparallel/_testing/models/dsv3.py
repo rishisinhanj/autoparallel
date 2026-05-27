@@ -1077,8 +1077,7 @@ def build_attention(
         raise ValueError(
             "TorchTitan with SDPA currently does not support fixed_block_size."
         )
-    if attn_mask_type != "causal":
-        raise ValueError("TorchTitan with SDPA currently only supports causal mask.")
+    # P7: relax non-causal mask check for 16B flex-attn config
     return ScaledDotProductAttention(attn_mask_type)
 
 

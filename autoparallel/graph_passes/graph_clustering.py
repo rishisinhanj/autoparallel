@@ -62,7 +62,11 @@ def _prepare_op_strategy(op_strategy):
     # view ops, which propagate the input shardings to the output.
     # So we also add the strategy for a node as a hash key to avoid
     # clustering nodes that look the same but have different strategies
-    return str(op_strategy)
+    
+    try:
+        return str(op_strategy)
+    except AttributeError:
+        return f"<op_strategy id={id(op_strategy)}>"
 
 
 def _hash_node(node, strategies, input_pickler):
