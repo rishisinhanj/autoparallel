@@ -16,6 +16,7 @@ from torch import nn
 from torch.distributed.tensor import DeviceMesh, DTensor
 from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.flex_attention import flex_attention
 
 from autoparallel.collectives import all_to_all, axis_size, local_map
 
@@ -1070,6 +1071,61 @@ class ScaledDotProductAttention(torch.nn.Module):
             return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
 
 
+def _causal_score_mod(
+    score: torch.Tensor,
+    b: torch.Tensor,
+    h: torch.Tensor,
+    q_idx: torch.Tensor,
+    kv_idx: torch.Tensor,
+) -> torch.Tensor:
+    """Causal score mod for flex_attention.
+
+    Implemented via arithmetic on the existing score tensor (no fresh tensors).
+    Subtracts a large constant when q < kv so the softmax output is effectively
+    zero in masked positions. Equivalent to an upper-triangular mask without
+    triggering ``lift_fresh_copy`` inside FunctionalTensor mode during AP/AOT
+    joint-graph tracing -- ``score.new_tensor(-inf)`` does trigger that path,
+    so we avoid creating any new tensors here.
+    """
+    # (kv_idx > q_idx) is a bool tensor produced by the flex_attention HOP
+    # itself, not a fresh allocation -- so this is safe to lift.
+    return score - 1.0e9 * (kv_idx > q_idx).to(score.dtype)
+
+
+class FlexAttention(torch.nn.Module):
+    """Causal flex_attention wrapper for AP's _testing DSv3.
+
+    Mirrors the call signature of ``ScaledDotProductAttention`` so the
+    Attention block doesn't need to know which backend it's using:
+    ``self.sdpa(q, k, v, scale=...)`` works for both.
+
+    Treats both ``causal`` and ``block_causal`` mask types as causal --
+    DSv3's MLA path generates the same causal pattern, and torchtitan's
+    ``block_causal`` reduces to causal when no document-boundary
+    information is plumbed through (which is the case here).
+    """
+
+    def __init__(self, attn_mask_type: str) -> None:
+        super().__init__()
+        if attn_mask_type not in ("causal", "block_causal"):
+            raise ValueError(
+                f"FlexAttention supports mask_type in ('causal', 'block_causal'), "
+                f"got {attn_mask_type!r}"
+            )
+        self.attn_mask_type = attn_mask_type
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        scale: float | None = None,
+    ) -> torch.Tensor:
+        # q/k/v come in as (bs, n_heads, seqlen, head_dim) -- already
+        # transposed by the caller (see Attention.forward).
+        return flex_attention(q, k, v, score_mod=_causal_score_mod, scale=scale)
+
+
 def build_attention(
     use_flex_attn: bool, attn_mask_type: str, fixed_block_size: int | None = None
 ):
@@ -1077,6 +1133,11 @@ def build_attention(
         raise ValueError(
             "TorchTitan with SDPA currently does not support fixed_block_size."
         )
+    # U1: dispatch on attention backend so DSv3 16B (which configures
+    # attn_backend="flex" + mask_type="block_causal") gets a real
+    # flex_attention call rather than silently falling through to SDPA.
+    if use_flex_attn:
+        return FlexAttention(attn_mask_type)
     if attn_mask_type != "causal":
         raise ValueError("TorchTitan with SDPA currently only supports causal mask.")
     return ScaledDotProductAttention(attn_mask_type)
@@ -1428,7 +1489,13 @@ class Attention(nn.Module):
             mscale = 0.1 * attn_config.mscale * math.log(rope_cfg.rope_factor) + 1.0
             self.softmax_scale = self.softmax_scale * mscale * mscale
 
-        use_flex_attn = "FlexAttention" in type(attn_config.inner_attention).__name__
+        # Use __qualname__ rather than __name__: torchtitan's nested
+        # FlexAttention.Config has __name__ == "Config" (just the class name)
+        # but __qualname__ == "FlexAttention.Config" (which is what the
+        # substring check actually needs).
+        use_flex_attn = (
+            "FlexAttention" in type(attn_config.inner_attention).__qualname__
+        )
         self.sdpa = build_attention(use_flex_attn, attn_config.mask_type)
 
     def forward(
